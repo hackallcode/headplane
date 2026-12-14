@@ -6,7 +6,7 @@ import Callout from "~/components/callout";
 import Code from "~/components/code";
 import Input from "~/components/input";
 import Link from "~/components/link";
-import { appConfigContext, authContext, oidcContext } from "~/server/context";
+import { appConfigContext, authContext, jwtAuthContext, oidcContext } from "~/server/context";
 import type { OidcError, OidcService } from "~/server/oidc/provider";
 import { useLiveData } from "~/utils/live-data";
 import log from "~/utils/log";
@@ -22,11 +22,16 @@ export async function loader({ request, context, url }: Route.LoaderArgs) {
   const auth = context.get(authContext);
   const config = context.get(appConfigContext);
   const oidc = context.get(oidcContext);
+  const jwtAuth = context.get(jwtAuthContext);
 
   try {
     await auth.require(request);
     return redirect("/machines");
   } catch {}
+
+  // The assertion was already verified and logged by auth.require; its
+  // presence here means it was rejected.
+  const jwtAuthRejected = jwtAuth !== undefined && request.headers.has(jwtAuth.header);
 
   const qp = url.searchParams;
   const urlState = qp.get("s") ?? undefined;
@@ -51,18 +56,22 @@ export async function loader({ request, context, url }: Route.LoaderArgs) {
     oidcService &&
     config.oidc?.disable_api_key_login &&
     oidcStatus?.state === "ready" &&
-    urlState !== "logout"
+    urlState !== "logout" &&
+    !urlState?.startsWith("error_")
   ) {
     return redirect("/oidc/start");
   }
 
   const isOidcConnectorEnabled = oidcStatus?.state === "ready";
+  const isApiKeyLoginEnabled = !(isOidcConnectorEnabled && config.oidc?.disable_api_key_login);
   const oidcErrorCodes = oidcStatus?.state === "error" ? [oidcStatus.error.code] : [];
 
   return {
+    isApiKeyLoginEnabled,
     isCookieSecureEnabled: config.server.cookie_secure,
     isOidcConnectorEnabled,
     oidcErrorCodes,
+    jwtAuthRejected,
     urlState,
   };
 }
@@ -77,7 +86,14 @@ function logLoginOidcError(context: string, error: OidcError): void {
 }
 
 export default function Page({ loaderData, actionData }: Route.ComponentProps) {
-  const { isCookieSecureEnabled, isOidcConnectorEnabled, oidcErrorCodes, urlState } = loaderData;
+  const {
+    isApiKeyLoginEnabled,
+    isCookieSecureEnabled,
+    isOidcConnectorEnabled,
+    oidcErrorCodes,
+    jwtAuthRejected,
+    urlState,
+  } = loaderData;
 
   const [showCookieWarning, setShowCookieWarning] = useState(false);
   const [params] = useSearchParams();
@@ -119,7 +135,12 @@ export default function Page({ loaderData, actionData }: Route.ComponentProps) {
     return <Logout />;
   }
 
-  const notice = urlState?.startsWith("error_") ? (
+  const notice = jwtAuthRejected ? (
+    <Callout className="mb-6" title="Proxy sign-in failed" variant="error">
+      The assertion from the identity-aware proxy was not accepted. The Headplane log has the
+      reason.
+    </Callout>
+  ) : urlState?.startsWith("error_") ? (
     <OidcErrorNotice code={urlState} />
   ) : oidcErrorCodes.includes("discovery_failed") ? (
     <OidcDiscoveryFailedNotice />
@@ -147,40 +168,44 @@ export default function Page({ loaderData, actionData }: Route.ComponentProps) {
           >
             Continue with SSO
           </Button>
-          <div className="text-muted my-6 flex items-center gap-3 text-xs">
-            <span className="bg-line h-px flex-1" />
-            or
-            <span className="bg-line h-px flex-1" />
-          </div>
+          {isApiKeyLoginEnabled && (
+            <div className="text-muted my-6 flex items-center gap-3 text-xs">
+              <span className="bg-line h-px flex-1" />
+              or
+              <span className="bg-line h-px flex-1" />
+            </div>
+          )}
         </>
       )}
-      <Form className="flex flex-col gap-3" method="POST">
-        <Input
-          autoComplete="current-password"
-          errorMessage={actionData?.success === false ? actionData.message : undefined}
-          invalid={actionData?.success === false}
-          label="API key"
-          labelTooltip={
-            <>
-              Create one by running{" "}
-              <Code className="whitespace-nowrap">headscale apikeys create</Code> on your Headscale
-              server.
-            </>
-          }
-          name="api_key"
-          placeholder="hskey-api-…"
-          required
-          type="password"
-        />
-        <Button
-          className="w-full"
-          pending={navigation.state === "submitting"}
-          type="submit"
-          variant={isOidcConnectorEnabled ? "secondary" : "primary"}
-        >
-          Sign in with API key
-        </Button>
-      </Form>
+      {isApiKeyLoginEnabled && (
+        <Form className="flex flex-col gap-3" method="POST">
+          <Input
+            autoComplete="current-password"
+            errorMessage={actionData?.success === false ? actionData.message : undefined}
+            invalid={actionData?.success === false}
+            label="API key"
+            labelTooltip={
+              <>
+                Create one by running{" "}
+                <Code className="whitespace-nowrap">headscale apikeys create</Code> on your
+                Headscale server.
+              </>
+            }
+            name="api_key"
+            placeholder="hskey-api-…"
+            required
+            type="password"
+          />
+          <Button
+            className="w-full"
+            pending={navigation.state === "submitting"}
+            type="submit"
+            variant={isOidcConnectorEnabled ? "secondary" : "primary"}
+          >
+            Sign in with API key
+          </Button>
+        </Form>
+      )}
     </Shell>
   );
 }
